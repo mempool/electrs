@@ -1,3 +1,5 @@
+#![allow(clippy::uninlined_format_args)]
+
 extern crate error_chain;
 #[macro_use]
 extern crate log;
