@@ -1,0 +1,9 @@
+[advisories]
+ignore = [
+    # bincode is unmaintained, but no patched version exists.
+    # It defines the on-disk DB encoding, so replacing it needs a DB migration.
+    "RUSTSEC-2025-0141",
+    # chrono is unmaintained, but no patched version exists.
+    # stderrlog needs it for the --timestamp option.
+    "RUSTSEC-2026-0543",
+]

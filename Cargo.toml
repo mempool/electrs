@@ -30,7 +30,7 @@ base64 = "0.13.0"
 bincode-do-not-use-directly = { version = "1.3.1", package = "bincode" }
 bitcoin = { version = "0.32.8", features = [ "serde" ] }
 bounded-vec-deque = "0.1.1"
-clap = "2.33.3"
+clap = { version = "2.33.3", default-features = false, features = ["suggestions", "vec_map"] }
 crossbeam-channel = "0.5.0"
 dirs = "4.0.0"
 elements = { version = "0.26.1", features = [ "serde" ], optional = true }
@@ -44,7 +44,7 @@ log = "0.4.11"
 socket2 = { version = "0.4", features = ["all"] }
 num_cpus = "1.12.0"
 page_size = "0.4.2"
-prometheus = "0.13"
+prometheus = "0.14"
 ppp = "2.3.0"
 rayon = "1.5.0"
 rocksdb = "0.24.0"
@@ -53,7 +53,7 @@ serde_derive = "1.0.118"
 serde_json = "1.0.60"
 sha2 = "0.10.7"
 signal-hook = "0.3"
-stderrlog = "0.5.0"
+stderrlog = "0.6.0"
 time = { version = "0.3", features = ["formatting"] }
 tiny_http = "0.11"
 url = "2.2.0"
@@ -75,4 +75,4 @@ codegen-units = 1
 
 [patch.crates-io.electrum-client]
 git = "https://github.com/mempool/rust-electrum-client"
-rev = "4bbfc612d594fe23282c439d4bdc446cff01ba1c" # 0.24.1/add-peer branch
+rev = "2b7f0a462669c1444d78fb0e632eb85933e80359" # 0.24.2/add-peer branch
