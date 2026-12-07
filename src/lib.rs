@@ -1,4 +1,5 @@
 #![recursion_limit = "1024"]
+#![allow(clippy::uninlined_format_args)]
 
 extern crate rocksdb;
 
