@@ -39,7 +39,9 @@ use crate::util::{
 
 const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 4);
 const MAX_HEADERS: usize = 2016;
-const MAX_BATCH: usize = 20;
+// Wallets can sync up to 150 addresses at once. Bound checkpoint work separately.
+const MAX_BATCH: usize = 150;
+const MAX_CHECKPOINT_PROOFS_PER_BATCH: usize = 20;
 
 #[cfg(feature = "electrum-discovery")]
 use crate::electrum::DiscoveryManager;
@@ -975,10 +977,33 @@ impl Connection {
     }
 }
 
+fn requests_checkpoint_proof(cmd: &Value) -> bool {
+    let positive = |i: usize| cmd["params"][i].as_u64().is_some_and(|n| n > 0);
+    match cmd["method"].as_str() {
+        Some("blockchain.block.header") => positive(1),
+        // A zero count returns an empty list without a proof.
+        Some("blockchain.block.headers") => positive(1) && positive(2),
+        _ => false,
+    }
+}
+
 fn handle_batch(mut commands: Vec<Value>, mut handle: impl FnMut(&Value) -> Value) -> Value {
     if commands.len() > MAX_BATCH {
         return json_rpc_error(
             format!("Batch exceeds {MAX_BATCH} requests"),
+            Some(&Value::Null),
+            JsonRpcV2Error::InvalidRequest,
+        );
+    }
+    if commands.len() > MAX_CHECKPOINT_PROOFS_PER_BATCH
+        && commands
+            .iter()
+            .filter(|cmd| requests_checkpoint_proof(cmd))
+            .count()
+            > MAX_CHECKPOINT_PROOFS_PER_BATCH
+    {
+        return json_rpc_error(
+            format!("Batch exceeds {MAX_CHECKPOINT_PROOFS_PER_BATCH} checkpoint proofs"),
             Some(&Value::Null),
             JsonRpcV2Error::InvalidRequest,
         );
@@ -990,11 +1015,48 @@ fn handle_batch(mut commands: Vec<Value>, mut handle: impl FnMut(&Value) -> Valu
 }
 
 #[test]
-fn batch_limit_precedes_dispatch() {
-    let batch: Vec<_> = (0..20).map(Value::from).collect();
-    let response = handle_batch(batch.clone(), Value::clone);
-    assert_eq!(response, Value::Array(batch));
-    let err = handle_batch(vec![Value::Null; 21], |_| unreachable!());
+fn wallet_batches_preserve_ids_and_order() {
+    for method in [
+        "blockchain.scripthash.get_history",
+        "blockchain.scripthash.get_balance",
+        "blockchain.scripthash.listunspent",
+        "blockchain.transaction.get",
+    ] {
+        let batch: Vec<_> = (0..150)
+            .map(|i| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": method,
+                    "params": [format!("{i:064x}")],
+                    "id": format!("1-{i}"),
+                })
+            })
+            .collect();
+        for size in [2, 20, 21, 150] {
+            let response = handle_batch(batch[..size].to_vec(), |cmd| cmd["id"].clone());
+            let ids: Vec<_> = (0..size).map(|i| json!(format!("1-{i}"))).collect();
+            assert_eq!(response, Value::Array(ids));
+        }
+    }
+    let err = handle_batch(vec![Value::Null; 151], |_| unreachable!());
+    assert_eq!(err["error"]["code"], -32600);
+}
+
+#[test]
+fn checkpoint_limit_covers_both_methods_before_dispatch() {
+    let single = json!({"method": "blockchain.block.header", "params": [0, 1], "id": 1});
+    let range = json!({"method": "blockchain.block.headers", "params": [0, 1, 1], "id": 2});
+    let mut batch = vec![single; 10];
+    batch.extend(vec![range.clone(); 10]);
+    batch.push(json!({"method": "blockchain.block.header", "params": [0, 0], "id": 3}));
+    batch.push(json!({"method": "blockchain.block.headers", "params": [0, 1], "id": 4}));
+    batch.push(json!({"method": "blockchain.block.headers", "params": [0, 0, 1], "id": 5}));
+    assert_eq!(
+        handle_batch(batch.clone(), Value::clone),
+        Value::Array(batch.clone())
+    );
+    batch.push(range);
+    let err = handle_batch(batch, |_| unreachable!());
     assert_eq!(err["error"]["code"], -32600);
 }
 
