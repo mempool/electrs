@@ -39,6 +39,7 @@ use crate::util::{
 
 const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 4);
 const MAX_HEADERS: usize = 2016;
+const MAX_BATCH: usize = 20;
 
 #[cfg(feature = "electrum-discovery")]
 use crate::electrum::DiscoveryManager;
@@ -133,6 +134,7 @@ fn get_status_hash(txs: Vec<(Txid, Option<BlockId>)>, query: &Query) -> Option<F
 #[repr(i16)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JsonRpcV2Error {
+    ServerBusy = 2,
     ParseError = -32700,
     InvalidRequest = -32600,
     MethodNotFound = -32601,
@@ -549,6 +551,9 @@ impl Connection {
         // TODO: return application errors should be sent to the client
         Ok(match result {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(e) if matches!(e.kind(), ErrorKind::HeaderProofBusy) => {
+                json_rpc_error(e, Some(id), JsonRpcV2Error::ServerBusy)
+            }
             Err(e) => {
                 warn!(
                     "rpc #{} {} {:?} failed: {}",
@@ -717,7 +722,7 @@ impl Connection {
                         Message::Proxy(addresses) => {
                             self.set_proxy_client(addresses);
                             if let Err(e) = self.register_client() {
-                                info!("[{}] {}", self.client_string(), e);
+                                error!("[{}] {}", self.client_string(), e);
                                 self.chan.close();
                                 return Ok(());
                             }
@@ -741,13 +746,7 @@ impl Connection {
     fn handle_line(&mut self, line: &String) -> Value {
         if let Ok(json_value) = from_str(line) {
             match json_value {
-                Value::Array(mut arr) => {
-                    for cmd in &mut arr {
-                        // Replace each cmd with its response in-memory.
-                        *cmd = self.handle_value(cmd);
-                    }
-                    Value::Array(arr)
-                }
+                Value::Array(arr) => handle_batch(arr, |cmd| self.handle_value(cmd)),
                 cmd => self.handle_value(&cmd),
             }
         } else {
@@ -976,6 +975,29 @@ impl Connection {
     }
 }
 
+fn handle_batch(mut commands: Vec<Value>, mut handle: impl FnMut(&Value) -> Value) -> Value {
+    if commands.len() > MAX_BATCH {
+        return json_rpc_error(
+            format!("Batch exceeds {MAX_BATCH} requests"),
+            Some(&Value::Null),
+            JsonRpcV2Error::InvalidRequest,
+        );
+    }
+    for cmd in &mut commands {
+        *cmd = handle(cmd);
+    }
+    Value::Array(commands)
+}
+
+#[test]
+fn batch_limit_precedes_dispatch() {
+    let batch: Vec<_> = (0..20).map(Value::from).collect();
+    let response = handle_batch(batch.clone(), Value::clone);
+    assert_eq!(response, Value::Array(batch));
+    let err = handle_batch(vec![Value::Null; 21], |_| unreachable!());
+    assert_eq!(err["error"]["code"], -32600);
+}
+
 #[inline]
 fn json_rpc_error(
     input: impl core::fmt::Display,
@@ -1189,7 +1211,7 @@ impl RPC {
 
                     // Enforce maximum connection limit
                     if threads.len() >= max_clients {
-                        warn!(
+                        error!(
                             "[{}] rejecting connection: max clients reached ({}/{})",
                             stream.addr_string(),
                             threads.len(),
