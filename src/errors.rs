@@ -5,6 +5,10 @@ error_chain! {
     }
 
     errors {
+        HeaderProofBusy {
+            display("Checkpoint proof busy, retry later")
+        }
+
         Connection(msg: String) {
             description("Connection error")
             display("Connection error: {}", msg)
