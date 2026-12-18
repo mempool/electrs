@@ -6,7 +6,10 @@ mod client;
 #[cfg(feature = "electrum-discovery")]
 mod discovery;
 #[cfg(feature = "electrum-discovery")]
-pub use {client::Client, discovery::DiscoveryManager};
+pub use {
+    client::Client,
+    discovery::{DiscoveryManager, DEFAULT_BLACKLIST_URL},
+};
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

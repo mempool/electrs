@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{hash_map::Entry, BinaryHeap, HashMap, HashSet};
 use std::convert::TryInto;
 use std::fmt;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
@@ -24,6 +25,13 @@ const MAX_CONSECUTIVE_FAILURES: usize = 24; // drop servers after 24 consecutive
 const MAX_QUEUE_SIZE: usize = 500; // refuse accepting new servers if we have that many health check jobs
 const MAX_SERVERS_PER_REQUEST: usize = 3; // maximum number of server hosts added per server.add_peer call
 const MAX_SERVICES_PER_REQUEST: usize = 6; // maximum number of services added per server.add_peer call
+const BLACKLIST_REFRESH: Duration = Duration::from_secs(600); // re-download the server blacklist every 10 minutes
+const BLACKLIST_TIMEOUT: Duration = Duration::from_secs(30);
+const BLACKLIST_MAX_BYTES: usize = 1024 * 1024;
+
+/// The list of servers known to act maliciously towards users, also used by ElectrumX
+/// (https://github.com/spesmilo/electrum-server-blacklist). Used by default on Bitcoin mainnet.
+pub const DEFAULT_BLACKLIST_URL: &str = "https://electrum.org/blacklist.json";
 
 #[derive(Debug)]
 pub struct DiscoveryManager {
@@ -47,6 +55,10 @@ pub struct DiscoveryManager {
 
     /// Optional, will not support onion hosts without this
     tor_proxy: Option<SocketAddr>,
+
+    /// Servers on this list (hostnames, "*.domain" wildcards or IPs) are never checked nor listed.
+    /// Refreshed by the blacklist thread, see `spawn_blacklist_thread`.
+    blacklist: RwLock<HashSet<String>>,
 }
 
 /// A Server corresponds to a single IP address or onion hostname, with one or more services
@@ -116,6 +128,7 @@ impl DiscoveryManager {
             tor_proxy,
             healthy: Default::default(),
             queue: Default::default(),
+            blacklist: Default::default(),
         };
         add_default_servers(&discovery, our_network);
         discovery
@@ -158,6 +171,10 @@ impl DiscoveryManager {
                 };
                 if !is_remote_addr(&addr) || self.our_addrs.contains(&addr) {
                     warn!("skipping own or non-remote server addr");
+                    return None;
+                }
+                if self.is_blacklisted(&hostname, &addr) {
+                    warn!("skipping blacklisted server {}", hostname);
                     return None;
                 }
                 // ensure the server address matches the ip that advertised it to us.
@@ -222,6 +239,7 @@ impl DiscoveryManager {
             .read()
             .unwrap()
             .iter()
+            .filter(|(addr, server)| !self.is_blacklisted(&server.hostname, addr))
             .map(|(addr, server)| {
                 ServerEntry(addr.clone(), server.hostname.clone(), server.feature_strs())
             })
@@ -246,6 +264,19 @@ impl DiscoveryManager {
         debug!("processing {:?}", job);
 
         let was_healthy = job.is_healthy();
+
+        // blacklisted servers are kept in the queue (they may leave the list), but are not checked
+        // and are dropped from the healthy set
+        if self.is_blacklisted(&job.hostname, &job.addr) {
+            debug!("{} is on the server blacklist, skipping it", job.hostname);
+            if was_healthy {
+                self.remove_unhealthy_service(&job);
+            }
+            job.last_check = Some(Instant::now());
+            job.last_healthy = None;
+            self.queue.write().unwrap().push(job);
+            return Ok(());
+        }
 
         match self.check_server(&job.addr, &job.hostname, job.service) {
             Ok(features) => {
@@ -373,6 +404,36 @@ impl DiscoveryManager {
         );
 
         Ok(())
+    }
+
+    fn is_blacklisted(&self, hostname: &str, addr: &ServerAddr) -> bool {
+        let ip = match addr {
+            ServerAddr::Clearnet(ip) => Some(*ip),
+            ServerAddr::Onion(_) => None,
+        };
+        is_blacklisted(&self.blacklist.read().unwrap(), hostname, ip)
+    }
+
+    /// Download the server blacklist from `url` now and every BLACKLIST_REFRESH. If a download
+    /// fails, the previous list is kept.
+    pub fn spawn_blacklist_thread(manager: Arc<DiscoveryManager>, url: String) {
+        spawn_thread("discovery-blacklist", move || loop {
+            match fetch_blacklist(&url) {
+                Ok(blacklist) => {
+                    info!(
+                        "server blacklist from {} has {} entries",
+                        url,
+                        blacklist.len()
+                    );
+                    *manager.blacklist.write().unwrap() = blacklist;
+                }
+                Err(e) => warn!(
+                    "could not retrieve the server blacklist from {}: {:?}",
+                    url, e
+                ),
+            }
+            thread::sleep(BLACKLIST_REFRESH);
+        });
     }
 
     pub fn spawn_jobs_thread(manager: Arc<DiscoveryManager>) {
@@ -504,6 +565,44 @@ impl fmt::Display for Service {
     }
 }
 
+fn fetch_blacklist(url: &str) -> Result<HashSet<String>> {
+    let agent = ureq::AgentBuilder::new().timeout(BLACKLIST_TIMEOUT).build();
+    let resp = agent.get(url).call().chain_err(|| "request failed")?;
+    let mut body = Vec::new();
+    resp.into_reader()
+        .take(BLACKLIST_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .chain_err(|| "download failed")?;
+    ensure!(body.len() <= BLACKLIST_MAX_BYTES, "blacklist too large");
+    parse_blacklist(&body)
+}
+/// The blacklist is a JSON array of hostnames, "*.domain.tld" wildcards and IP addresses
+fn parse_blacklist(json: &[u8]) -> Result<HashSet<String>> {
+    let entries: Vec<String> = serde_json::from_slice(json).chain_err(|| "invalid blacklist")?;
+    Ok(entries
+        .iter()
+        .map(|entry| normalize_hostname(entry))
+        .filter(|entry| !entry.is_empty())
+        .collect())
+}
+
+fn normalize_hostname(hostname: &str) -> String {
+    hostname.trim().trim_end_matches('.').to_lowercase()
+}
+
+/// Same rules as ElectrumX: the hostname, "*." + its last two labels, or its IP address
+fn is_blacklisted(blacklist: &HashSet<String>, hostname: &str, ip: Option<IpAddr>) -> bool {
+    if blacklist.is_empty() {
+        return false;
+    }
+    let hostname = normalize_hostname(hostname);
+    let labels: Vec<&str> = hostname.split('.').collect();
+    let wildcard = format!("*.{}", labels[labels.len().saturating_sub(2)..].join("."));
+    blacklist.contains(&hostname)
+        || blacklist.contains(&wildcard)
+        || ip.is_some_and(|ip| blacklist.contains(&ip.to_string()))
+}
+
 fn is_remote_addr(addr: &ServerAddr) -> bool {
     match addr {
         ServerAddr::Onion(_) => true,
@@ -529,6 +628,34 @@ mod tests {
     use crate::config::VERSION_STRING;
 
     const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 4);
+
+    #[test]
+    fn test_blacklist() {
+        let blacklist =
+            parse_blacklist(br#"[" *.Bad.example ", "evil.example.org.", "192.0.2.1", ""]"#)
+                .unwrap();
+        assert_eq!(blacklist.len(), 3);
+        assert!(parse_blacklist(br#"{"evil.example.org": 1}"#).is_err());
+        assert!(parse_blacklist(br#"["evil.example.org", 1]"#).is_err());
+
+        let none = None;
+        assert!(is_blacklisted(&blacklist, "evil.example.org", none));
+        assert!(is_blacklisted(&blacklist, "EVIL.Example.org.", none));
+        assert!(!is_blacklisted(&blacklist, "www.evil.example.org", none));
+        assert!(is_blacklisted(&blacklist, "electrum.bad.example", none));
+        assert!(is_blacklisted(&blacklist, "a.b.bad.example.", none));
+        assert!(is_blacklisted(&blacklist, "bad.example", none));
+        assert!(!is_blacklisted(&blacklist, "notbad.example", none));
+        assert!(is_blacklisted(&blacklist, "192.0.2.1", none));
+        let ip = Some("192.0.2.1".parse().unwrap());
+        assert!(is_blacklisted(&blacklist, "good.example.net", ip));
+        assert!(!is_blacklisted(
+            &blacklist,
+            "good.example.net",
+            Some("192.0.2.2".parse().unwrap())
+        ));
+        assert!(!is_blacklisted(&HashSet::new(), "evil.example.org", ip));
+    }
 
     #[test]
     #[ignore = "This test requires external connection to server that no longer exists"]
