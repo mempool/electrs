@@ -451,21 +451,25 @@ impl TxOutValue {
     }
 }
 fn is_bare_multisig(script: &Script) -> bool {
-    let len = script.len();
     let bytes = script.as_bytes();
-    // 1-of-1 multisig is 37 bytes
-    // Max is 15 pubkeys
-    // Min is 1
-    // First byte must be <= the second to last (4-of-2 makes no sense)
     // We won't check the pubkeys, just assume anything with the form
-    //   OP_M ... OP_N OP_CHECKMULTISIG
-    // is bare multisig
-    len >= 37
-        && bytes[len - 1] == opcodes::all::OP_CHECKMULTISIG.to_u8()
-        && bytes[len - 2] >= opcodes::all::OP_PUSHNUM_1.to_u8()
-        && bytes[len - 2] <= opcodes::all::OP_PUSHNUM_15.to_u8()
-        && bytes[0] >= opcodes::all::OP_PUSHNUM_1.to_u8()
-        && bytes[0] <= bytes[len - 2]
+    //   M ... N OP_CHECKMULTISIG
+    // is bare multisig, where 1 <= M <= N <= 20 (MAX_PUBKEYS_PER_MULTISIG)
+    // Numbers up to 16 are OP_1 (0x51) to OP_16 (0x60)
+    // There is no opcode for 17 to 20, so they are pushed as a single byte
+    let required_sigs = match *bytes {
+        [op @ 0x51..=0x60, ..] => op - 0x50,
+        [0x01, n @ 17..=20, ..] => n,
+        _ => return false,
+    };
+    // 0xae is OP_CHECKMULTISIG
+    let num_keys = match *bytes {
+        [.., op @ 0x51..=0x60, 0xae] => op - 0x50,
+        [.., 0x01, n @ 17..=20, 0xae] => n,
+        _ => return false,
+    };
+    // 1-of-1 multisig is 37 bytes
+    bytes.len() >= 37 && required_sigs <= num_keys
 }
 
 fn is_anchor(script: &Script) -> bool {
