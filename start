@@ -164,8 +164,17 @@ do
 	ELECTRUM_MAX_CLIENTS=1000
 	MAIN_LOOP_DELAY=500
 	DAEMON_CONF="${HOME}/${DAEMON}.conf"
-	HTTP_SOCKET_FILE="${HOME}/socket/esplora-${DAEMON}-${NETWORK}"
-	RPC_SOCKET_FILE="${HOME}/socket/electrum-${DAEMON}-${NETWORK}"
+	# if the shared name is a symlink, bind electrs's own name and leave the link alone
+	if [ "${DAEMON}" = "bitcoin" ] && [ -L "${HOME}/socket/esplora-${DAEMON}-${NETWORK}" ];then
+		HTTP_SOCKET_FILE="${HOME}/socket/electrs-${DAEMON}-${NETWORK}"
+	else
+		HTTP_SOCKET_FILE="${HOME}/socket/esplora-${DAEMON}-${NETWORK}"
+	fi
+	if [ "${DAEMON}" = "bitcoin" ] && [ -L "${HOME}/socket/electrum-${DAEMON}-${NETWORK}" ];then
+		RPC_SOCKET_FILE="${HOME}/socket/electrs-electrum-${NETWORK}"
+	else
+		RPC_SOCKET_FILE="${HOME}/socket/electrum-${DAEMON}-${NETWORK}"
+	fi
 
 	# get RPC credentials from bitcoin.conf or elements.conf directly
 	echo "[*] Getting RPC credentials from ${DAEMON_CONF}"
